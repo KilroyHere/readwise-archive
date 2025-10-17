@@ -1,10 +1,16 @@
 """
 Module for archiving articles using archive.today.
 """
-import requests
-from bs4 import BeautifulSoup
 import os
+import subprocess
 import time
+
+from bs4 import BeautifulSoup
+
+DEFAULT_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36"
+)
 
 def create_directory(dir_path):
     """Create directory if it doesn't exist."""
@@ -49,19 +55,39 @@ def get_final_redirected_url(initial_url, max_retries=3, retry_delay=2):
     Returns:
         str: The final URL after all redirects or None if failed.
     """
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36"
-    }
-    
     for attempt in range(max_retries):
         try:
-            response = requests.get(initial_url, headers=headers)
-            return response.url
-        except requests.RequestException as e:
-            print(f"Attempt {attempt+1}/{max_retries} failed: {e}")
+            result = subprocess.run(
+                [
+                    "curl",
+                    "-s",
+                    "-L",
+                    "-A",
+                    DEFAULT_USER_AGENT,
+                    "-o",
+                    "/dev/null",
+                    "-w",
+                    "%{url_effective}",
+                    initial_url,
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            final_url = result.stdout.strip()
+            if final_url:
+                return final_url
+            print(
+                f"Attempt {attempt+1}/{max_retries} did not return a redirected URL for {initial_url}"
+            )
+        except subprocess.CalledProcessError as e:
+            error_message = e.stderr.strip() if e.stderr else str(e)
+            print(
+                f"Attempt {attempt+1}/{max_retries} failed to fetch redirected URL: {error_message}"
+            )
             if attempt < max_retries - 1:
                 time.sleep(retry_delay)
-    
+
     print(f"Failed to get redirected URL for {initial_url} after {max_retries} attempts")
     return None
 
@@ -77,24 +103,50 @@ def extract_actual_archive_link(archive_page_url, max_retries=3, retry_delay=2):
     Returns:
         str: The actual archive link or None if not found.
     """
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36"
-    }
-    
     for attempt in range(max_retries):
         try:
-            response = requests.get(archive_page_url, headers=headers)
-            
-            if response.status_code == 429:
+            result = subprocess.run(
+                [
+                    "curl",
+                    "-s",
+                    "-L",
+                    "-A",
+                    DEFAULT_USER_AGENT,
+                    "-w",
+                    "\n%{http_code}",
+                    archive_page_url,
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            stdout = result.stdout
+            if "\n" in stdout:
+                body, status_line = stdout.rsplit("\n", 1)
+            else:
+                body, status_line = "", stdout
+            body = body.rstrip("\n")
+            status_code_str = status_line.strip()
+            try:
+                status_code = int(status_code_str)
+            except ValueError:
+                status_code = None
+                print(
+                    f"Unable to parse status code from archive response on attempt {attempt+1}"
+                )
+                if attempt < max_retries - 1:
+                    time.sleep(retry_delay)
+                continue
+            if status_code == 429:
                 print("Rate limited (429). Waiting before retrying...")
                 time.sleep(retry_delay * 2)  # Longer delay for rate limiting
                 continue
-            elif response.status_code != 200:
-                print(f"Failed to fetch page: {response.status_code}")
+            elif status_code and status_code != 200:
+                print(f"Failed to fetch page: {status_code}")
                 time.sleep(retry_delay)
                 continue
 
-            soup = BeautifulSoup(response.text, "html.parser")
+            soup = BeautifulSoup(body, "html.parser")
             
             # Find the first div with class "TEXT-BLOCK"
             text_block = soup.find("div", class_="TEXT-BLOCK")
@@ -109,8 +161,11 @@ def extract_actual_archive_link(archive_page_url, max_retries=3, retry_delay=2):
             if attempt < max_retries - 1:
                 time.sleep(retry_delay)
                 
-        except requests.exceptions.RequestException as e:
-            print(f"Error fetching the page on attempt {attempt+1}: {e}")
+        except subprocess.CalledProcessError as e:
+            error_message = e.stderr.strip() if e.stderr else str(e)
+            print(
+                f"Error fetching the page on attempt {attempt+1}: {error_message}"
+            )
             if attempt < max_retries - 1:
                 time.sleep(retry_delay)
     
